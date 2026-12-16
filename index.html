@@ -20,6 +20,169 @@
   <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Song+Myung&display=swap">
   <link rel="stylesheet" href="https://cdn.jsdelivr.net/gh/orioncactus/pretendard@v1.3.9/dist/web/variable/pretendardvariable-dynamic-subset.min.css">
   <link rel="stylesheet" href="TemplateData/style.css">
+  <script>
+    /* SHROUD keep-alive for online play (web build)
+     *
+     * Browsers stop calling requestAnimationFrame while the page is hidden: another tab is in front, the window is
+     * minimized, or (Chrome/Edge on Windows) the window is completely covered by another app. Unity's WebGL main loop
+     * runs only on requestAnimationFrame, so the whole game freezes; Application.runInBackground does not help here.
+     * Online that is fatal: a room host who switches to a messenger to send the room code stops answering, the joining
+     * player gives up after 15 s ("상대에게 연결할 수 없습니다 (시간 초과)"), and Relay drops a host that stays silent.
+     *
+     * While the page is hidden AND online play is going on (a relay WebSocket is open, or the game talked to Unity's
+     * online services in the last 20 s), the pending frame callbacks are driven from a worker timer (20 Hz); worker
+     * timers are not throttled like page timers. Those hidden frames run the game but draw nothing. Offline (menus,
+     * story, CPU matches) a hidden page still pauses as before, and a visible page always runs on the browser's own
+     * frames.
+     *
+     * Diagnostics: window.__shroudKeepAlive (hiddenTicks, sockets, ticker).
+     */
+    (function () {
+      if (typeof window === "undefined" || window.__shroudKeepAlive) return;
+      var nativeRAF = window.requestAnimationFrame;
+      var nativeCAF = window.cancelAnimationFrame;
+      if (typeof nativeRAF !== "function" || typeof document === "undefined" || typeof document.hidden === "undefined") return;
+      nativeRAF = nativeRAF.bind(window);
+      nativeCAF = typeof nativeCAF === "function" ? nativeCAF.bind(window) : null;
+
+      var SERVICE_GRACE_MS = 20000;
+      var stats = (window.__shroudKeepAlive = { hiddenTicks: 0, sockets: 0, ticker: "none" });
+      var lastService = -Infinity, inflight = 0;
+
+      // ---- online activity: open WebSockets (the Relay link) and requests to Unity's online services
+      function touch() { lastService = performance.now(); }
+      function isServiceUrl(url) {
+        try { return /(^|\.)unity(3d)?\.com$/i.test(new URL(url, location.href).hostname); } catch (e) { return false; }
+      }
+      function online() {
+        return stats.sockets > 0 || inflight > 0 || performance.now() - lastService < SERVICE_GRACE_MS;
+      }
+
+      if (typeof window.WebSocket === "function" && typeof Proxy === "function") {
+        window.WebSocket = new Proxy(window.WebSocket, {
+          construct: function (target, args, newTarget) {
+            var ws = Reflect.construct(target, args, newTarget);
+            var open = true;
+            stats.sockets++;
+            ws.addEventListener("close", function () { if (open) { open = false; stats.sockets--; touch(); } });
+            return ws;
+          },
+        });
+      }
+
+      if (typeof window.fetch === "function") {
+        var nativeFetch = window.fetch;
+        window.fetch = function (input, init) {
+          var url = typeof input === "string" ? input : (input && input.url) || String(input);
+          if (!isServiceUrl(url)) return nativeFetch.apply(this, arguments);
+          inflight++;
+          touch();
+          var p = nativeFetch.apply(this, arguments);
+          var done = function () { inflight--; touch(); };
+          p.then(done, done);
+          return p;
+        };
+      }
+
+      // ---- no drawing while hidden: nobody sees those frames, and a browser can stall its GPU process when a hidden
+      // page keeps drawing. Draw and clear calls are skipped only while the page is hidden; they change no GL state, and
+      // the first visible frame draws everything again.
+      var skipDraw = false;
+      [window.WebGLRenderingContext, window.WebGL2RenderingContext].forEach(function (C) {
+        if (!C || !C.prototype) return;
+        ["drawArrays", "drawElements", "drawArraysInstanced", "drawElementsInstanced", "drawRangeElements", "clear",
+         "clearBufferfv", "clearBufferiv", "clearBufferuiv", "clearBufferfi", "blitFramebuffer"].forEach(function (name) {
+          var orig = C.prototype[name];
+          if (typeof orig !== "function") return;
+          C.prototype[name] = function () { if (skipDraw) return; return orig.apply(this, arguments); };
+        });
+      });
+
+      // ---- frames while hidden
+      var pending = new Map(); // id -> { cb, nid }
+      var nextId = 1;
+      var ticker = null;
+
+      function arm(id, entry) {
+        entry.nid = nativeRAF(function (ts) {
+          if (pending.get(id) !== entry) return; // already run by the hidden-page ticker
+          pending.delete(id);
+          entry.cb(ts);
+        });
+      }
+
+      // 20 frames a second while hidden: enough for the relay, the lobby and the rollback session (battles step their
+      // 60 Hz simulation from the elapsed time), at a third of the drawing work. One tick in flight at a time: the next
+      // one is asked for only after the frame ran, so a slow machine never piles up ticks. Offline, the page stays
+      // paused like any hidden page and only checks twice a second.
+      var FRAME_MS = 50;
+
+      function flush() {
+        if (pending.size === 0) return;
+        stats.hiddenTicks++;
+        var now = performance.now();
+        var batch = Array.from(pending.values());
+        pending.clear();
+        skipDraw = true;
+        try {
+          for (var i = 0; i < batch.length; i++) {
+            try { batch[i].cb(now); } catch (e) { setTimeout(function () { throw e; }); }
+          }
+        } finally { skipDraw = false; }
+      }
+
+      function onTick() {
+        if (!document.hidden) return; // visible again: the browser's own frames take over
+        if (!online()) { ticker.next(500); return; }
+        var t0 = performance.now();
+        flush();
+        ticker.next(Math.max(0, FRAME_MS - (performance.now() - t0)));
+      }
+
+      function makeTicker() {
+        try {
+          var src = "var t=0;onmessage=function(e){clearTimeout(t);if(e.data>=0)t=setTimeout(function(){postMessage(0)},e.data)};";
+          var w = new Worker(URL.createObjectURL(new Blob([src], { type: "text/javascript" })));
+          w.onmessage = onTick;
+          stats.ticker = "worker";
+          return { next: function (ms) { w.postMessage(ms); }, stop: function () { w.postMessage(-1); } };
+        } catch (e) {
+          // No worker allowed here: page timers are throttled while hidden, but that still beats a frozen game.
+          var t = 0;
+          stats.ticker = "timeout";
+          return { next: function (ms) { clearTimeout(t); t = setTimeout(onTick, ms); }, stop: function () { clearTimeout(t); t = 0; } };
+        }
+      }
+
+      window.requestAnimationFrame = function (cb) {
+        var id = nextId++;
+        var entry = { cb: cb, nid: 0 };
+        pending.set(id, entry);
+        if (!document.hidden) arm(id, entry);
+        return id;
+      };
+
+      window.cancelAnimationFrame = function (id) {
+        var entry = pending.get(id);
+        if (!entry) return;
+        pending.delete(id);
+        if (entry.nid && nativeCAF) nativeCAF(entry.nid);
+      };
+
+      function onVisibility() {
+        if (document.hidden) {
+          if (!ticker) ticker = makeTicker();
+          ticker.next(0);
+        } else {
+          if (ticker) ticker.stop();
+          pending.forEach(function (entry, id) { if (!entry.nid) arm(id, entry); });
+        }
+      }
+
+      document.addEventListener("visibilitychange", onVisibility);
+      if (document.hidden) onVisibility();
+    })();
+  </script>
 </head>
 <body>
   <header class="top">
