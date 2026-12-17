@@ -8,4 +8,4 @@
 
 GitHub Pages 설정: 저장소 Settings → Pages → Source "Deploy from a branch" → Branch `main`, 폴더 `/ (root)` → Save.
 
-사이트 버전: v0.9.10 (2026-11-06)
+사이트 버전: v1.5 (2026-12-17)
